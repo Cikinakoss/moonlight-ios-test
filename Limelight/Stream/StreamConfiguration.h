@@ -6,6 +6,8 @@
 //  Copyright (c) 2014 Moonlight Stream. All rights reserved.
 //
 
+#import "LatencyExperiments.h"
+
 @interface StreamConfiguration : NSObject
 
 @property NSString* host;
@@ -32,6 +34,7 @@
 @property BOOL useFramePacing;
 // Snapshot shared by video presentation and physical-gamepad input for this stream.
 @property BOOL lowLatencyMode;
+@property MLLatencyExperiments latencyExperiments;
 @property NSData* serverCert;
 
 @end

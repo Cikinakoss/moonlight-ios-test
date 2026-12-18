@@ -19,6 +19,7 @@ typedef struct {
 } controller_touch_context_t;
 
 @property (nullable, nonatomic, retain) GCController* gamepad;
+@property (nullable, nonatomic, strong) dispatch_queue_t originalHandlerQueue;
 @property (nonatomic)                   int playerIndex;
 @property (nonatomic)                   int lastButtonFlags;
 @property (nonatomic)                   int emulatingButtonFlags;

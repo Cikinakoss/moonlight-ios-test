@@ -12,6 +12,7 @@
 #import "OnScreenControls.h"
 
 #import "DataManager.h"
+#include <math.h>
 #include "Limelight.h"
 
 @import GameController;
@@ -21,6 +22,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 @interface ControllerSupport ()
 -(void) updateFinished:(Controller*)controller eventTimeUs:(uint64_t)eventTimeUs;
+-(Controller*) controllerForPlayer:(NSInteger)player;
 @end
 
 @implementation ControllerSupport {
@@ -31,7 +33,11 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     id _keyboardConnectObserver;
     id _keyboardDisconnectObserver;
     
-    NSLock *_controllerStreamLock;
+    NSRecursiveLock *_controllerStreamLock;
+    dispatch_queue_t _physicalGamepadQueue;
+    uint64_t _gamepadCallbackCount;
+    double _gamepadCallbackAgeTotal;
+    double _gamepadCallbackAgeMax;
     NSMutableDictionary *_controllers;
     id<ControllerSupportDelegate> _delegate;
     
@@ -62,7 +68,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) rumble:(unsigned short)controllerNumber lowFreqMotor:(unsigned short)lowFreqMotor highFreqMotor:(unsigned short)highFreqMotor
 {
-    Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
+    Controller* controller = [self controllerForPlayer:controllerNumber];
     if (controller == nil && controllerNumber == 0 && _oscEnabled) {
         // TODO: Rumble emulation for OSC
     }
@@ -77,7 +83,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) rumbleTriggers:(uint16_t)controllerNumber leftTrigger:(uint16_t)leftTrigger rightTrigger:(uint16_t)rightTrigger
 {
-    Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
+    Controller* controller = [self controllerForPlayer:controllerNumber];
     if (controller == nil && controllerNumber == 0 && _oscEnabled) {
         // TODO: Trigger rumble emulation for OSC
     }
@@ -93,7 +99,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 - (void) setMotionEventState:(uint16_t)controllerNumber motionType:(uint8_t)motionType reportRateHz:(uint16_t)reportRateHz
 {
     if (@available(iOS 14.0, tvOS 14.0, *)) {
-        Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
+        Controller* controller = [self controllerForPlayer:controllerNumber];
         if (controller == nil) {
             // No connected controller for this player
             return;
@@ -180,7 +186,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) setControllerLed:(uint16_t)controllerNumber r:(uint8_t)r g:(uint8_t)g b:(uint8_t)b {
     if (@available(iOS 14.0, tvOS 14.0, *)) {
-        Controller* controller = [_controllers objectForKey:[NSNumber numberWithInteger:controllerNumber]];
+        Controller* controller = [self controllerForPlayer:controllerNumber];
         if (controller == nil) {
             // No connected controller for this player
             return;
@@ -324,7 +330,32 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(uint16_t) getActiveGamepadMask
 {
-    return (_multiController ? _controllerNumbers : 1) | (_oscEnabled ? 1 : 0);
+    [_controllerStreamLock lock];
+    uint16_t mask = (_multiController ? _controllerNumbers : 1) | (_oscEnabled ? 1 : 0);
+    [_controllerStreamLock unlock];
+    return mask;
+}
+
+-(Controller*) controllerForPlayer:(NSInteger)player
+{
+    [_controllerStreamLock lock];
+    Controller* controller = _controllers[@(player)];
+    [_controllerStreamLock unlock];
+    return controller;
+}
+
+-(NSString*) gamepadCallbackStats
+{
+    [_controllerStreamLock lock];
+    uint64_t count = _gamepadCallbackCount;
+    double total = _gamepadCallbackAgeTotal;
+    double peak = _gamepadCallbackAgeMax;
+    _gamepadCallbackCount = 0;
+    _gamepadCallbackAgeTotal = _gamepadCallbackAgeMax = 0;
+    [_controllerStreamLock unlock];
+    return count ? [NSString stringWithFormat:@"Gamepad event age: %.2f / %.2f ms (avg / max, %llu events; %@ queue)",
+        1000 * total / count, 1000 * peak, (unsigned long long)count,
+        _physicalGamepadQueue ? @"dedicated" : @"main"] : nil;
 }
 
 -(void) updateFinished:(Controller*)controller
@@ -337,7 +368,8 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     BOOL exitRequested = NO;
     
     [_controllerStreamLock lock];
-    if (_cleanedUp || controller == nil) {
+    if (_cleanedUp || controller == nil ||
+        (controller.gamepad && _controllers[@(controller.playerIndex)] != controller)) {
         [_controllerStreamLock unlock];
         return;
     }
@@ -359,14 +391,17 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             int16_t rightStickY = controller.lastRightStickY;
             
             // If this is merged with another controller, combine the inputs
-            if (controller.mergedWithController) {
-                buttonFlags |= controller.mergedWithController.lastButtonFlags;
-                leftTrigger = MAX(leftTrigger, controller.mergedWithController.lastLeftTrigger);
-                rightTrigger = MAX(rightTrigger, controller.mergedWithController.lastRightTrigger);
-                leftStickX = MAX_MAGNITUDE(leftStickX, controller.mergedWithController.lastLeftStickX);
-                leftStickY = MAX_MAGNITUDE(leftStickY, controller.mergedWithController.lastLeftStickY);
-                rightStickX = MAX_MAGNITUDE(rightStickX, controller.mergedWithController.lastRightStickX);
-                rightStickY = MAX_MAGNITUDE(rightStickY, controller.mergedWithController.lastRightStickY);
+            Controller* merged = controller.mergedWithController;
+            if (merged) {
+                @synchronized(merged) {
+                    buttonFlags |= merged.lastButtonFlags;
+                    leftTrigger = MAX(leftTrigger, merged.lastLeftTrigger);
+                    rightTrigger = MAX(rightTrigger, merged.lastRightTrigger);
+                    leftStickX = MAX_MAGNITUDE(leftStickX, merged.lastLeftStickX);
+                    leftStickY = MAX_MAGNITUDE(leftStickY, merged.lastLeftStickY);
+                    rightStickX = MAX_MAGNITUDE(rightStickX, merged.lastRightStickX);
+                    rightStickY = MAX_MAGNITUDE(rightStickY, merged.lastRightStickY);
+                }
             }
             
             // Player 1 is always present for OSC
@@ -418,6 +453,10 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             }
             
             controller.extendedGamepad.valueChangedHandler = NULL;
+            if (_physicalGamepadQueue && controller.handlerQueue == _physicalGamepadQueue) {
+                Controller* registered = [self controllerForPlayer:controller.playerIndex];
+                controller.handlerQueue = registered.originalHandlerQueue ?: dispatch_get_main_queue();
+            }
         }
     }
 }
@@ -651,11 +690,20 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         return NO;
     }
     
-    // Begin polling for battery status
-    [self initializeControllerBattery:limeController];
-    
     // Remember that we've reported arrival already
     limeController.reportedArrival = YES;
+    if ([NSThread isMainThread]) {
+        [self initializeControllerBattery:limeController];
+    }
+    else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self->_controllerStreamLock lock];
+            if (!self->_cleanedUp && self->_controllers[@(limeController.playerIndex)] == limeController) {
+                [self initializeControllerBattery:limeController];
+            }
+            [self->_controllerStreamLock unlock];
+        });
+    }
     return YES;
 }
 
@@ -717,7 +765,8 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         
         if (useLegacyPausedHandler) {
             controller.controllerPausedHandler = ^(GCController *controller) {
-                Controller* limeController = [self->_controllers objectForKey:[NSNumber numberWithInteger:controller.playerIndex]];
+                Controller* limeController = [self controllerForPlayer:controller.playerIndex];
+                if (limeController.gamepad != controller) { return; }
                 
                 // Get off the main thread
                 dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
@@ -734,6 +783,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         }
         
         if (controller.extendedGamepad != NULL) {
+            Controller* registered = [self controllerForPlayer:controller.playerIndex];
+            if (_physicalGamepadQueue && registered) {
+                registered.originalHandlerQueue = controller.handlerQueue;
+                controller.handlerQueue = _physicalGamepadQueue;
+            }
+            __weak Controller* registeredController = registered;
             // Disable system gestures on the gamepad to avoid interfering
             // with in-game controller actions
             if (@available(iOS 14.0, tvOS 14.0, *)) {
@@ -743,9 +798,23 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             }
             
             controller.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *gamepad, GCControllerElement *element) {
+                double callbackAge = -1;
+                if (@available(iOS 17.0, tvOS 17.0, *)) {
+                    if (self->_snappyGamepadInput) { callbackAge = gamepad.controller.input.lastEventLatency; }
+                }
                 uint64_t eventTimeUs = LiRecordGamepadCallback();
-                Controller* limeController = [self->_controllers objectForKey:[NSNumber numberWithInteger:gamepad.controller.playerIndex]];
-                if (limeController == nil) return;
+                [self->_controllerStreamLock lock];
+                Controller* limeController = registeredController;
+                if (self->_cleanedUp || !limeController ||
+                    self->_controllers[@(limeController.playerIndex)] != limeController) {
+                    [self->_controllerStreamLock unlock];
+                    return;
+                }
+                if (callbackAge >= 0 && isfinite(callbackAge)) {
+                    self->_gamepadCallbackCount++;
+                    self->_gamepadCallbackAgeTotal += callbackAge;
+                    self->_gamepadCallbackAgeMax = MAX(self->_gamepadCallbackAgeMax, callbackAge);
+                }
                 short leftStickX, leftStickY;
                 short rightStickX, rightStickY;
                 unsigned char leftTrigger, rightTrigger;
@@ -846,6 +915,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
                 [self updateRightStick:limeController x:rightStickX y:rightStickY];
                 [self updateTriggers:limeController left:leftTrigger right:rightTrigger];
                 [self updateFinished:limeController eventTimeUs:eventTimeUs];
+                [self->_controllerStreamLock unlock];
             };
         }
     } else {
@@ -996,6 +1066,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 }
 
 -(Controller*) assignController:(GCController*)controller {
+    [_controllerStreamLock lock];
     for (int i = 0; i < 4; i++) {
         if (!(_controllerNumbers & (1 << i))) {
             _controllerNumbers |= (1 << i);
@@ -1032,10 +1103,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             [_controllers setObject:limeController forKey:[NSNumber numberWithInteger:controller.playerIndex]];
             
             Log(LOG_I, @"Assigning controller index: %d", i);
+            [_controllerStreamLock unlock];
             return limeController;
         }
     }
     
+    [_controllerStreamLock unlock];
     return nil;
 }
 
@@ -1094,19 +1167,26 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(NSUInteger) getConnectedGamepadCount
 {
-    return _controllers.count;
+    [_controllerStreamLock lock];
+    NSUInteger count = _controllers.count;
+    [_controllerStreamLock unlock];
+    return count;
 }
 
 -(id) initWithConfig:(StreamConfiguration*)streamConfig delegate:(id<ControllerSupportDelegate>)delegate
 {
     self = [super init];
     
-    _controllerStreamLock = [[NSLock alloc] init];
+    _controllerStreamLock = [[NSRecursiveLock alloc] init];
     _controllers = [[NSMutableDictionary alloc] init];
     _controllerNumbers = 0;
     _multiController = streamConfig.multiController;
     _swapABXYButtons = streamConfig.swapABXYButtons;
     _snappyGamepadInput = streamConfig.lowLatencyMode;
+    if (_snappyGamepadInput && (streamConfig.latencyExperiments & MLLatencyExperimentGamepadQueue)) {
+        _physicalGamepadQueue = dispatch_queue_create("com.moonlight.gamepad-events",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    }
     _delegate = delegate;
 
     _oscController = [[Controller alloc] init];
@@ -1120,8 +1200,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     
     for (GCController* controller in [GCController controllers]) {
         if ([ControllerSupport isSupportedGamepad:controller]) {
-            [self assignController:controller];
-            [self registerControllerCallbacks:controller];
+            if ([self assignController:controller]) { [self registerControllerCallbacks:controller]; }
             
             // Note: We cannot report controller arrival to the host here,
             // because the connection has not been established yet.
@@ -1150,7 +1229,9 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             [self registerControllerCallbacks:controller];
             
             // Report the controller arrival to the host if we're connected
+            [self->_controllerStreamLock lock];
             [self reportControllerArrival:limeController];
+            [self->_controllerStreamLock unlock];
             
             // Re-evaluate the on-screen control mode
             [self updateAutoOnScreenControlMode];
@@ -1170,44 +1251,38 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         }
         
         [self unregisterControllerCallbacks:controller];
+        [self->_controllerStreamLock lock];
+        Controller* limeController = self->_controllers[@(controller.playerIndex)];
+        if (limeController.gamepad != controller) {
+            [self->_controllerStreamLock unlock];
+            return;
+        }
         self->_controllerNumbers &= ~(1 << controller.playerIndex);
         Log(LOG_I, @"Unassigning controller index: %ld", (long)controller.playerIndex);
         
-        Controller* limeController = [self->_controllers objectForKey:[NSNumber numberWithInteger:controller.playerIndex]];
-        if (limeController) {
-            // Stop haptics on this controller
-            [self cleanupControllerHaptics:limeController];
-            
-            // Stop motion reports on this controller
-            [self cleanupControllerMotion:limeController];
-            
-            // Stop battery reports on this controller
-            [self cleanupControllerBattery:limeController];
-            
-            // Disassociate this controller from any controllers merged with it
-            if (limeController.mergedWithController) {
-                assert(limeController.mergedWithController.mergedWithController == limeController);
-                limeController.mergedWithController.mergedWithController = nil;
-            }
-            
-            // Inform the server of the updated active gamepads before removing this controller
-            if (self->_snappyGamepadInput) {
-                @synchronized(limeController) {
-                    limeController.lastButtonFlags = limeController.emulatingButtonFlags = 0;
-                    limeController.lastLeftTrigger = limeController.lastRightTrigger = 0;
-                    limeController.lastLeftStickX = limeController.lastLeftStickY = 0;
-                    limeController.lastRightStickX = limeController.lastRightStickY = 0;
-                }
-            }
-            [self updateFinished:limeController];
-            [self->_controllers removeObjectForKey:[NSNumber numberWithInteger:controller.playerIndex]];
-            
-            // Re-evaluate the on-screen control mode
-            [self updateAutoOnScreenControlMode];
-            
-            // Notify the delegate
-            [self->_delegate gamepadPresenceChanged];
+        [self cleanupControllerHaptics:limeController];
+        [self cleanupControllerMotion:limeController];
+        [self cleanupControllerBattery:limeController];
+
+        if (limeController.mergedWithController.mergedWithController == limeController) {
+            limeController.mergedWithController.mergedWithController = nil;
         }
+        // Inform the server of the updated active gamepads before removing this controller.
+        if (self->_snappyGamepadInput) {
+            @synchronized(limeController) {
+                limeController.lastButtonFlags = limeController.emulatingButtonFlags = 0;
+                limeController.lastLeftTrigger = limeController.lastRightTrigger = 0;
+                limeController.lastLeftStickX = limeController.lastLeftStickY = 0;
+                limeController.lastRightStickX = limeController.lastRightStickY = 0;
+            }
+        }
+        [self updateFinished:limeController];
+        limeController.mergedWithController = nil;
+        [self->_controllers removeObjectForKey:[NSNumber numberWithInteger:controller.playerIndex]];
+        [self->_controllerStreamLock unlock];
+
+        [self updateAutoOnScreenControlMode];
+        [self->_delegate gamepadPresenceChanged];
     }];
     
     if (@available(iOS 14.0, tvOS 14.0, *)) {
@@ -1258,10 +1333,12 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
 
 -(void) connectionEstablished
 {
+    [_controllerStreamLock lock];
     for (Controller* controller in [_controllers allValues]) {
         // Report the controller arrival to the host if we haven't done so yet
         [self reportControllerArrival:controller];
     }
+    [_controllerStreamLock unlock];
 }
 
 -(void) cleanup
@@ -1283,20 +1360,23 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     _keyboardConnectObserver = nil;
     _keyboardDisconnectObserver = nil;
     
+    [_controllerStreamLock lock];
     _controllerNumbers = 0;
-    
     for (Controller* controller in [_controllers allValues]) {
         [self cleanupControllerHaptics:controller];
         [self cleanupControllerMotion:controller];
         [self cleanupControllerBattery:controller];
     }
-    [_controllers removeAllObjects];
+    [_controllerStreamLock unlock];
     
     for (GCController* controller in [GCController controllers]) {
         if ([ControllerSupport isSupportedGamepad:controller]) {
             [self unregisterControllerCallbacks:controller];
         }
     }
+    [_controllerStreamLock lock];
+    [_controllers removeAllObjects];
+    [_controllerStreamLock unlock];
     
     if (@available(iOS 14.0, tvOS 14.0, *)) {
         for (GCMouse* mouse in [GCMouse mice]) {

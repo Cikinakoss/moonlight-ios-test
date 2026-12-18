@@ -11,6 +11,7 @@
 #define Log(...) do {} while (0)
 static BOOL busy, rendererLowLatency, connectionLowLatency;
 static int connectionFrameRate;
+static MLLatencyExperiments rendererExperiments;
 static int created, terminated, failures, requests;
 static void (^duringRequest)(NSString*);
 
@@ -20,11 +21,17 @@ static void (^duringRequest)(NSString*);
 - (void)launchFailed:(NSString*)message;
 @end
 @interface VideoDecoderRenderer : NSObject
-- (id)initWithView:(UIView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)ratio useFramePacing:(BOOL)pacing lowLatencyMode:(BOOL)lowLatencyMode;
+- (id)initWithView:(UIView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)ratio
+    useFramePacing:(BOOL)pacing lowLatencyMode:(BOOL)lowLatencyMode experiments:(MLLatencyExperiments)experiments;
 @end
 static __weak VideoDecoderRenderer* lastRenderer;
 @implementation VideoDecoderRenderer
-- (id)initWithView:(UIView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)ratio useFramePacing:(BOOL)pacing lowLatencyMode:(BOOL)lowLatencyMode { rendererLowLatency = lowLatencyMode; return [super init]; }
+- (id)initWithView:(UIView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)ratio
+    useFramePacing:(BOOL)pacing lowLatencyMode:(BOOL)lowLatencyMode experiments:(MLLatencyExperiments)experiments {
+    rendererLowLatency = lowLatencyMode;
+    rendererExperiments = experiments;
+    return [super init];
+}
 @end
 #include "connection-under-test.inc"
 @implementation Connection {
@@ -159,10 +166,12 @@ int main(void) {
         config.width = config.height = 16;
         config.frameRate = 60;
         config.lowLatencyMode = YES;
+        config.latencyExperiments = MLLatencyExperimentMetal | MLLatencyExperimentSampleCache;
         stream = [[StreamManager alloc] initWithConfig:config renderView:[UIView new] connectionCallbacks:[TestCallbacks new]];
         [stream main]; drainMainQueue();
         CHECK(created == 2 && rendererLowLatency && connectionLowLatency);
         CHECK(connectionFrameRate == 60);
+        CHECK(rendererExperiments == (MLLatencyExperimentMetal | MLLatencyExperimentSampleCache));
         [stream stopStream]; CHECK(terminated == 2);
         NSLog(@"PASS: startup cancellation, preset propagation, and renderer ownership after repeated stop");
     }

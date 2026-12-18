@@ -10,6 +10,10 @@
 #import "StreamView.h"
 #import "LatestFrameDecoder.h"
 #import "LatestFramePresentationScheduler.h"
+#if !TARGET_OS_TV
+#import "LatestFrameMetalPresenter.h"
+#endif
+#include "Platform.h"
 
 #include <stdatomic.h>
 
@@ -45,6 +49,14 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
     // The mode is fixed for the renderer's lifetime. Only one path consumes frames.
     BOOL _lowLatencyMode;
+    MLLatencyExperiments _experiments;
+#if !TARGET_OS_TV
+    LatestFrameMetalPresenter* _metalPresenter;
+#endif
+    NSUInteger _lateDecodeUnits;
+    CFTimeInterval _lastCatchUp;
+    atomic_uint _catchUps;
+    atomic_uint _maxAssembledAgeUs;
     LatestFrameDecoder* _latestDecoder;
     LatestFramePresentationScheduler* _latestPresentationScheduler;
     dispatch_queue_t _latestPresentationQueue;
@@ -110,7 +122,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
 }
 
-- (id)initWithView:(StreamView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)aspectRatio useFramePacing:(BOOL)useFramePacing lowLatencyMode:(BOOL)lowLatencyMode
+- (id)initWithView:(StreamView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)aspectRatio
+    useFramePacing:(BOOL)useFramePacing lowLatencyMode:(BOOL)lowLatencyMode experiments:(MLLatencyExperiments)experiments
 {
     self = [super init];
     
@@ -122,7 +135,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         _lowLatencyMode = lowLatencyMode;
     }
     if (_lowLatencyMode) {
+        _experiments = experiments;
         _latestDecoder = [[LatestFrameDecoder alloc] init];
+        _latestDecoder.cacheSampleMetadata = (_experiments & MLLatencyExperimentSampleCache) != 0;
+        _latestDecoder.measureDecodeBacklog = (_experiments & MLLatencyExperimentDecodeCatchUp) != 0;
         dispatch_queue_t presentationQueue = dispatch_queue_create("com.moonlight.latest-presentation",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         _latestPresentationQueue = presentationQueue;
@@ -143,6 +159,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     atomic_init(&_enqueuedFrames, 0);
     atomic_init(&_backpressureDrops, 0);
     atomic_init(&_rendererReady, -1);
+    atomic_init(&_catchUps, 0);
+    atomic_init(&_maxAssembledAgeUs, 0);
     _videoSubmitGroup = dispatch_group_create();
     _videoSubmitQueue = dispatch_queue_create("com.moonlight.video-submit",
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
@@ -165,6 +183,32 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
     [self performOnMainThread:^{
         [self reinitializeDisplayLayer];
+#if !TARGET_OS_TV
+        if (@available(iOS 17.0, *)) {
+            if ((self->_experiments & MLLatencyExperimentMetal) &&
+                !(self->videoFormat & (VIDEO_FORMAT_MASK_10BIT | VIDEO_FORMAT_MASK_YUV444))) {
+                __weak VideoDecoderRenderer* weakSelf = self;
+                UIScreen* screen = self->_view.window.screen ?: UIScreen.mainScreen;
+                self->_metalPresenter = [[LatestFrameMetalPresenter alloc] initWithDecoder:self->_latestDecoder
+                    queue:self->_latestPresentationQueue contentLayer:self->displayLayer frameRate:self->frameRate
+                    screen:screen firstFrame:^{
+                        VideoDecoderRenderer* renderer = weakSelf;
+                        if (renderer && !atomic_load(&renderer->_stopping)) {
+                            [renderer->_callbacks videoContentShown];
+                        }
+                    } failure:^{
+                        VideoDecoderRenderer* renderer = weakSelf;
+                        if (renderer && !atomic_load(&renderer->_stopping)) {
+                            [renderer->_latestPresentationScheduler requestPresentation];
+                        }
+                    }];
+                if (self->_metalPresenter) {
+                    [self->_view.layer insertSublayer:self->_metalPresenter.layer above:self->displayLayer];
+                    [self->_metalPresenter start];
+                }
+            }
+        }
+#endif
         self->_displayCallbacks = 0;
         self->_displayIntervalTotal = 0;
         self->_displayIntervalSamples = 0;
@@ -175,7 +219,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         atomic_store(&self->_rendererReady, -1);
         @synchronized (self) {
             if (self->_lowLatencyMode) {
-                self->_submissionStatistics = [NSString stringWithFormat:@"Low Latency: ON; trigger: Immediate; requested: %d FPS", self->frameRate];
+                self->_submissionStatistics = [NSString stringWithFormat:@"Low Latency: ON; trigger: %@; requested: %d FPS",
+                    [self lowLatencyPresentationTrigger], self->frameRate];
             }
             else {
                 self->_submissionStatistics = [NSString stringWithFormat:@"Low Latency: OFF; requested: %d FPS; submission: Display link", self->frameRate];
@@ -217,7 +262,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                 }
                 @autoreleasepool {
                     // A frame acquired during shutdown still needs exactly one completion.
-                    int status = atomic_load(&self->_stopping) ? DR_OK : [self submitVideoFrame:du];
+                    int status = [self submitLatestVideoFrame:du];
                     LiCompleteVideoFrame(handle, status);
                 }
             }
@@ -245,11 +290,51 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     return status;
 }
 
+- (int)submitLatestVideoFrame:(PDECODE_UNIT)du
+{
+    if (atomic_load(&_stopping)) { return DR_OK; }
+    uint64_t nowUs = PltGetMicroseconds();
+    uint64_t ageUs = du->enqueueTimeUs && nowUs > du->enqueueTimeUs ? nowUs - du->enqueueTimeUs : 0;
+    // The compressed worker is the sole writer; the overlay only resets the peak.
+    unsigned int previous = atomic_load(&_maxAssembledAgeUs);
+    unsigned int age = (unsigned int)MIN(ageUs, UINT32_MAX);
+    while (age > previous && !atomic_compare_exchange_weak(&_maxAssembledAgeUs, &previous, age)) {}
+    if (_experiments & MLLatencyExperimentDecodeCatchUp) {
+        CFTimeInterval budget = MAX(0.030, 3.0 / MAX(1, frameRate));
+        if (du->frameType != FRAME_TYPE_IDR &&
+            (ageUs >= budget * 1000000 || [_latestDecoder hasDecodeBacklogOlderThan:budget])) {
+            CFTimeInterval now = CACurrentMediaTime();
+            if (++_lateDecodeUnits >= 3 && now - _lastCatchUp >= 1.0) {
+                _lateDecodeUnits = 0;
+                _lastCatchUp = now;
+                atomic_fetch_add(&_catchUps, 1);
+                [_latestDecoder resetForCatchUp];
+                // Core drops queued dependent frames and requests a fresh IDR.
+                return DR_NEED_IDR;
+            }
+        }
+        else {
+            _lateDecodeUnits = 0;
+        }
+    }
+    return [self submitVideoFrame:du];
+}
+
 - (NSString*)getVideoSubmissionStats
 {
     @synchronized (self) {
         return _submissionStatistics ?: @"";
     }
+}
+
+- (NSString*)lowLatencyPresentationTrigger
+{
+#if !TARGET_OS_TV
+    if (@available(iOS 17.0, *)) {
+        if (_metalPresenter && !_metalPresenter.failed) { return @"Metal deadline"; }
+    }
+#endif
+    return @"Immediate";
 }
 
 - (void)updateSubmissionStatistics
@@ -269,8 +354,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         NSDictionary* stats = [_latestDecoder takeStatistics];
         NSDictionary* presentationStats = [_latestPresentationScheduler takeStatistics];
         NSString* text = [NSString stringWithFormat:
-            @"Low Latency: ON; trigger: Immediate; requested: %d FPS\nVT submitted/decoded: %.1f/%.1f FPS; async outputs: %.1f/s\nPresentation requests/enqueues: %.1f/%.1f per s; coalesced: %.1f/s\nOverwritten: %.1f/s; late rejected: %.1f/s; stale candidates: %.1f/s\nSlot depth: %@; presentation request depth: %d; VT in flight: %@\nDisplay callbacks: %.1f/s; link interval: %.2f ms\nVT drops/errors/resets: %@/%@/%@; presentation errors: %@\nDecode latency: %.2f ms; Presented Frame Age (selection): %.2f ms\nDecode Output -> Enqueue Age: %.2f ms\nDisplay not-ready checks: %u; readiness: %@; pixel format: %08x",
-            frameRate,
+            @"Low Latency: ON; trigger: %@; requested: %d FPS\nVT submitted/decoded: %.1f/%.1f FPS; async outputs: %.1f/s\nAVF requests/enqueues: %.1f/%.1f per s; coalesced: %.1f/s\nOverwritten: %.1f/s; late rejected: %.1f/s; stale candidates: %.1f/s\nSlot depth: %@; presentation request depth: %d; VT in flight: %@\nDisplay callbacks: %.1f/s; link interval: %.2f ms\nVT drops/errors/resets: %@/%@/%@; presentation errors: %@\nDecode latency: %.2f ms; AVF Frame Age (selection): %.2f ms\nAVF Decode Output -> Enqueue Age: %.2f ms\nAVF not-ready checks: %u; readiness: %@; pixel format: %08x",
+            [self lowLatencyPresentationTrigger], frameRate,
             [stats[@"submitted"] doubleValue] / interval, [stats[@"decoded"] doubleValue] / interval,
             [stats[@"asyncOutputs"] doubleValue] / interval, [presentationStats[@"requests"] doubleValue] / interval,
             [stats[@"enqueues"] doubleValue] / interval, [presentationStats[@"coalesced"] doubleValue] / interval,
@@ -282,6 +367,16 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             stats[@"resets"], stats[@"presentationErrors"], [stats[@"decodeMs"] doubleValue],
             [stats[@"enqueueSelectionAgeMs"] doubleValue], [stats[@"enqueueAgeMs"] doubleValue],
             backpressure, readiness, [stats[@"pixelFormat"] unsignedIntValue]];
+        NSString* presentation = @"AVFoundation Immediate";
+#if !TARGET_OS_TV
+        if (@available(iOS 17.0, *)) {
+            if (_metalPresenter && !_metalPresenter.failed) { presentation = [_metalPresenter takeStatistics]; }
+            else if (_experiments & MLLatencyExperimentMetal) { presentation = @"AVFoundation fallback (Metal unavailable or failed)"; }
+        }
+#endif
+        text = [text stringByAppendingFormat:@"\n%@\nAssembled queue peak: %.2f ms; catch-ups: %u; metadata cache: %@",
+            presentation, atomic_exchange(&_maxAssembledAgeUs, 0) / 1000.0, atomic_exchange(&_catchUps, 0),
+            (_experiments & MLLatencyExperimentSampleCache) ? @"ON" : @"OFF"];
         @synchronized (self) { _submissionStatistics = text; }
         Log(LOG_I, @"%@", text);
         _displayCallbacks = 0;
@@ -348,6 +443,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         // DrStop is called by the core on the connection/termination operation,
         // never the main thread. The main queue stays free for layer recovery.
         NSAssert(![NSThread isMainThread], @"Async video shutdown must run off the main thread");
+#if !TARGET_OS_TV
+        if (@available(iOS 17.0, *)) {
+            [self performOnMainThread:^{ [self->_metalPresenter stop]; }];
+        }
+#endif
         LiWakeWaitForVideoFrame();
         dispatch_group_wait(_videoSubmitGroup, DISPATCH_TIME_FOREVER);
         // Close/drain presentation before decoder teardown. Callbacks can only
@@ -366,6 +466,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         self->_displayLink = nil;
         [self->displayLayer removeFromSuperlayer];
         self->displayLayer = nil;
+#if !TARGET_OS_TV
+        if (@available(iOS 17.0, *)) {
+            self->_metalPresenter = nil;
+        }
+#endif
         if (@available(iOS 17.0, tvOS 17.0, *)) {
             self->_sampleBufferRenderer = nil;
         }
@@ -403,6 +508,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         [_latestReadinessRetry cancel];
         return;
     }
+#if !TARGET_OS_TV
+    if (@available(iOS 17.0, *)) {
+        if (_metalPresenter && !_metalPresenter.failed) { return; }
+    }
+#endif
     if (@available(iOS 17.0, tvOS 17.0, *)) {
         AVSampleBufferVideoRenderer* renderer = _sampleBufferRenderer;
         if (renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {

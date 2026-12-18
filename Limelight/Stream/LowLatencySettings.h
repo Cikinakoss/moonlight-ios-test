@@ -1,8 +1,10 @@
 // One preference for the tested video and physical-gamepad pipeline.
 #pragma once
 #import <Foundation/Foundation.h>
+#import "LatencyExperiments.h"
 
 static NSString* const MLLowLatencyPresetDefaultsKey = @"LowLatencyPreset";
+static NSString* const MLLatencyExperimentsDefaultsKey = @"LatencyExperiments";
 
 static inline BOOL MLLowLatencyPresetAvailable(void) {
     if (@available(iOS 17.0, tvOS 17.0, *)) { return YES; }

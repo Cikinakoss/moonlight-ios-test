@@ -257,6 +257,10 @@
 
 - (void)updateStatsOverlay {
     NSString* overlayText = [self->_streamMan getStatsOverlayText];
+    NSString* gamepadStats = [_controllerSupport gamepadCallbackStats];
+    if (overlayText && gamepadStats) {
+        overlayText = [overlayText stringByAppendingFormat:@"\n%@", gamepadStats];
+    }
     
     dispatch_async(dispatch_get_main_queue(), ^{
         [self updateOverlayText:overlayText];

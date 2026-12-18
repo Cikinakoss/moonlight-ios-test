@@ -29,6 +29,50 @@ static void output(LatestFrameDecoder* decoder, CVPixelBufferRef image, int pts,
         submittedAt:CACurrentMediaTime() status:noErr flags:kVTDecodeInfo_Asynchronous];
 }
 
+static void testSampleCacheAndRawImage(void) {
+    LatestFrameDecoder* decoder = [LatestFrameDecoder new];
+    decoder.cacheSampleMetadata = YES;
+    CVPixelBufferRef image = createImage();
+    output(decoder, image, 1, 1);
+    CMSampleBufferRef first = [decoder copyPresentationSampleAtTime:CACurrentMediaTime()];
+    CHECK(first);
+    output(decoder, image, 2, 2);
+    CMSampleBufferRef second = [decoder copyPresentationSampleAtTime:CACurrentMediaTime()];
+    CHECK(second);
+    CHECK(CMSampleBufferGetFormatDescription(first) == CMSampleBufferGetFormatDescription(second));
+    CHECK(CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(second), CMTimeMake(2, 120)) == 0);
+
+    CVPixelBufferRef changed = createImage();
+    CVBufferSetAttachment(changed, kCVImageBufferColorPrimariesKey,
+        kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    output(decoder, changed, 3, 3);
+    CMSampleBufferRef third = [decoder copyPresentationSampleAtTime:CACurrentMediaTime()];
+    CHECK(third && CMSampleBufferGetFormatDescription(third) != CMSampleBufferGetFormatDescription(second));
+    output(decoder, changed, 4, 4);
+    CFTimeInterval decodedAt = 0;
+    uint64_t sequence = 0, generation = 0;
+    CVPixelBufferRef raw = [decoder copyPendingImageDecodedAt:&decodedAt sequence:&sequence generation:&generation];
+    CHECK(raw == changed && decodedAt > 0 && [decoder isPresentationGenerationCurrent:generation]);
+    // A failed renderer leaves the last frame available. A late successful
+    // completion of an older image cannot consume a newer pending image.
+    output(decoder, image, 5, 5);
+    [decoder consumePendingImageForSequence:sequence generation:generation];
+    CVPixelBufferRef newest = [decoder copyPendingImageDecodedAt:NULL sequence:&sequence generation:&generation];
+    CHECK(newest == image);
+    [decoder consumePendingImageForSequence:sequence generation:generation];
+    CHECK([decoder copyPendingImageDecodedAt:NULL sequence:NULL generation:NULL] == NULL);
+    CVPixelBufferRelease(newest);
+    [decoder resetForCatchUp];
+    CHECK(![decoder isPresentationGenerationCurrent:generation]);
+    CVPixelBufferRelease(raw);
+    CVPixelBufferRelease(changed);
+    CVPixelBufferRelease(image);
+    CFRelease(first);
+    CFRelease(second);
+    CFRelease(third);
+    [decoder stop];
+}
+
 static void testImmediatePresentation(void) {
     @autoreleasepool {
         LatestFrameDecoder* decoder = [[LatestFrameDecoder alloc] init];
@@ -405,6 +449,7 @@ int main(void) {
             submittedAt:CACurrentMediaTime() status:-1 flags:0];
         CHECK(idrRequests == 1);
         testImmediatePresentation();
+        testSampleCacheAndRawImage();
         testPresentationSchedulerLifecycle();
         testConcurrentPresentationShutdown();
         testReadinessRetry();

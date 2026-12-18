@@ -3,6 +3,8 @@
 #import <VideoToolbox/VideoToolbox.h>
 
 @interface LatestFrameDecoder : NSObject
+@property (nonatomic) BOOL cacheSampleMetadata;
+@property (nonatomic) BOOL measureDecodeBacklog;
 // Called only by the serial compressed-video consumer.
 - (int)submitSampleBuffer:(CMSampleBufferRef)sample videoFormat:(int)videoFormat isIDR:(BOOL)isIDR;
 // Called by the sole presentation consumer when its renderer can accept an image.
@@ -10,6 +12,12 @@
 - (CMSampleBufferRef)copyPresentationSampleAtTime:(CFTimeInterval)time CF_RETURNS_RETAINED;
 - (CMSampleBufferRef)copyPresentationSampleAtTime:(CFTimeInterval)time decodedAt:(CFTimeInterval*)decodedAt
     sequence:(uint64_t*)sequence generation:(uint64_t*)generation CF_RETURNS_RETAINED;
+- (CVPixelBufferRef)copyPendingImageDecodedAt:(CFTimeInterval*)decodedAt sequence:(uint64_t*)sequence
+    generation:(uint64_t*)generation CF_RETURNS_RETAINED;
+- (void)consumePendingImageForSequence:(uint64_t)sequence generation:(uint64_t)generation;
+- (BOOL)isPresentationGenerationCurrent:(uint64_t)generation;
+- (BOOL)hasDecodeBacklogOlderThan:(CFTimeInterval)age;
+- (void)resetForCatchUp;
 // Signals newer output or a terminal decoder error, including without more input.
 // The callback only wakes a coalescer; it must not wait or do display work.
 - (void)setPresentationWakeHandler:(dispatch_block_t)handler;

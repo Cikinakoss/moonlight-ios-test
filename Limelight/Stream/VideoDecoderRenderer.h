@@ -9,12 +9,14 @@
 @import AVFoundation;
 
 #import "ConnectionCallbacks.h"
+#import "LatencyExperiments.h"
 
 #include "Limelight.h"
 
 @interface VideoDecoderRenderer : NSObject
 
-- (id)initWithView:(UIView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)aspectRatio useFramePacing:(BOOL)useFramePacing lowLatencyMode:(BOOL)lowLatencyMode;
+- (id)initWithView:(UIView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)aspectRatio
+    useFramePacing:(BOOL)useFramePacing lowLatencyMode:(BOOL)lowLatencyMode experiments:(MLLatencyExperiments)experiments;
 
 - (void)setupWithVideoFormat:(int)videoFormat width:(int)videoWidth height:(int)videoHeight frameRate:(int)frameRate;
 - (void)start;

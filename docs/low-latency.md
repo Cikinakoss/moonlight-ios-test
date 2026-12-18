@@ -72,8 +72,24 @@ starting against the dismissed view.
 
 ## Diagnostics and troubleshooting
 
+Four optional iPad experiments appear below the preset. They default to Off and
+apply on reconnect while Low Latency is On. Leave all four Off for the previous
+Low Latency baseline, then change one switch at a time.
+
+- **Dedicated Gamepad Queue** receives physical gamepad changes away from the
+  main thread. The overlay reports the mean and peak event age Apple provides.
+- **Metal Presentation (SDR)** selects the newest completed image near the
+  display deadline. It uses Core Image and Metal on 8-bit 4:2:0 streams. HDR,
+  10-bit, 4:4:4, and unavailable Metal rendering use AVFoundation Immediate.
+  The Metal statistics include OS-reported presentation time.
+- **Cache Video Sample Metadata** reuses source metadata and compatible decoded
+  image format descriptions. The image format check still protects color changes.
+- **Decoder Catch-Up** requests an IDR after sustained stale work, with a
+  minimum interval between catch-ups. A recovery can briefly hold the last image.
+  The overlay shows the assembled frame queue's peak age and catch-up count.
+
 Enable the existing statistics overlay to confirm **Low Latency: ON**,
-**trigger: Immediate**, and the requested stream FPS. It reports decode latency,
+the active presentation trigger, and the requested stream FPS. It reports decode latency,
 output-to-enqueue age, pending slot/worker depth, VT in-flight count, readiness,
 overwritten/rejected frames, and decoder/presentation errors. API enqueue counts
 and frame ages do not measure physical refreshes or end-to-end display latency.

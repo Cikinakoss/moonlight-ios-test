@@ -28,10 +28,17 @@
 }
 @end
 
+@interface LatestFrameDecoder ()
+- (CVPixelBufferRef)copyPendingImagePTS:(CMTime*)outPTS decodedAt:(CFTimeInterval*)decodedAt
+    sequence:(uint64_t*)sequence generation:(uint64_t*)generation consume:(BOOL)consume CF_RETURNS_RETAINED;
+@end
+
 @implementation LatestFrameDecoder {
     // Session/input state belongs exclusively to the serial submitter.
     VTDecompressionSessionRef _session;
     CMVideoFormatDescriptionRef _sessionFormat;
+    NSDictionary* _sessionMetadata;
+    CMVideoFormatDescriptionRef _imageFormat; // Only the presentation consumer uses this while running.
     uint64_t _nextSequence;
     CMTime _lastInputPTS;
     NSUInteger _creationFailures;
@@ -54,6 +61,7 @@
     uint64_t _submitted, _decoded, _overwritten, _presented, _late, _vtDropped;
     uint64_t _asyncOutputs, _errors, _resets, _presentationErrors;
     NSUInteger _inFlight;
+    NSMutableDictionary<NSNumber*, NSNumber*>* _decodeStarts; // Protected by _slotLock.
     double _decodeTimeTotal, _ageTotal;
     OSType _outputPixelFormat;
     dispatch_block_t _presentationWakeHandler;
@@ -75,6 +83,9 @@
     NSAssert(_session == NULL, @"Latest-frame decoder released before stop");
     if (_pendingImage) {
         CVPixelBufferRelease(_pendingImage);
+    }
+    if (_imageFormat) {
+        CFRelease(_imageFormat);
     }
 }
 
@@ -104,11 +115,13 @@
         CFRelease(_sessionFormat);
         _sessionFormat = NULL;
     }
+    _sessionMetadata = nil;
     [_slotLock lock];
     [self clearPendingImage];
     _newestPTS = kCMTimeInvalid;
     _newestSequence = 0;
     _inFlight = 0;
+    [_decodeStarts removeAllObjects];
     [_slotLock unlock];
     _lastInputPTS = kCMTimeInvalid;
 }
@@ -116,6 +129,30 @@
 - (void)stop {
     [self closeSession];
     [self setPresentationWakeHandler:nil];
+    if (_imageFormat) {
+        CFRelease(_imageFormat);
+        _imageFormat = NULL;
+    }
+}
+
+- (BOOL)hasDecodeBacklogOlderThan:(CFTimeInterval)age {
+    CFTimeInterval now = CACurrentMediaTime();
+    BOOL overdue = NO;
+    [_slotLock lock];
+    if (_decodeStarts.count >= 4) {
+        for (NSNumber* startedAt in _decodeStarts.objectEnumerator) {
+            if (now - startedAt.doubleValue >= age) {
+                overdue = YES;
+                break;
+            }
+        }
+    }
+    [_slotLock unlock];
+    return overdue;
+}
+
+- (void)resetForCatchUp {
+    [self closeSession];
 }
 
 - (void)setPresentationWakeHandler:(dispatch_block_t)handler {
@@ -201,6 +238,9 @@
         return status;
     }
     _sessionFormat = (CMVideoFormatDescriptionRef)CFRetain(format);
+    if (_cacheSampleMetadata) {
+        _sessionMetadata = [self imageMetadataFromFormat:format];
+    }
     OSStatus realtime = VTSessionSetProperty(_session, kVTDecompressionPropertyKey_RealTime, kCFBooleanTrue);
     NSLog(@"Latest decoder created: pixel format=%08x; RealTime status=%d", (unsigned)pixelFormat, (int)realtime);
     [self acceptOutputsAfterSessionCreation];
@@ -217,6 +257,9 @@
     [_slotLock lock];
     if (_inFlight > 0) {
         _inFlight--;
+    }
+    if (_measureDecodeBacklog) {
+        [_decodeStarts removeObjectForKey:@(sequence)];
     }
     if (flags & kVTDecodeInfo_FrameDropped) {
         _vtDropped++;
@@ -311,7 +354,7 @@
     LatestDecodeContext* context = [[LatestDecodeContext alloc] initWithSample:sample];
     context->sequence = ++_nextSequence;
     context->submittedAt = CACurrentMediaTime();
-    context->metadata = [self imageMetadataFromFormat:format];
+    context->metadata = _cacheSampleMetadata ? _sessionMetadata : [self imageMetadataFromFormat:format];
     [_slotLock lock];
     // Detect large timeline discontinuities (including RTP rollover), not normal
     // small B-frame PTS reordering. Old-epoch callbacks cannot revive stale images.
@@ -326,6 +369,10 @@
     context->generation = _generation;
     _submitted++;
     _inFlight++;
+    if (_measureDecodeBacklog) {
+        if (!_decodeStarts) { _decodeStarts = [NSMutableDictionary dictionary]; }
+        _decodeStarts[@(context->sequence)] = @(context->submittedAt);
+    }
     [_slotLock unlock];
     VTDecodeInfoFlags info = 0;
     OSStatus status = VTDecompressionSessionDecodeFrameWithOutputHandler(_session, sample,
@@ -353,31 +400,62 @@
     return [self copyPresentationSampleAtTime:time decodedAt:NULL sequence:NULL generation:NULL];
 }
 
-- (CMSampleBufferRef)copyPresentationSampleAtTime:(CFTimeInterval)time decodedAt:(CFTimeInterval*)decodedAt
-    sequence:(uint64_t*)sequence generation:(uint64_t*)generation {
+- (CVPixelBufferRef)copyPendingImagePTS:(CMTime*)outPTS decodedAt:(CFTimeInterval*)decodedAt
+    sequence:(uint64_t*)sequence generation:(uint64_t*)generation consume:(BOOL)consume {
     [_slotLock lock];
     if (!_pendingImage || !_acceptingOutputs || _needsReset) {
         [_slotLock unlock];
         return NULL;
     }
-    // Transfer the slot's +1 reference to this display selection; no pixel copy.
-    CVPixelBufferRef image = _pendingImage;
-    CMTime pts = _pendingPTS;
-    double age = MAX(0, time - _pendingReadyAt);
+    CVPixelBufferRef image = CVPixelBufferRetain(_pendingImage);
+    if (outPTS) { *outPTS = _pendingPTS; }
     NSDictionary* metadata = _pendingMetadata;
     if (decodedAt) { *decodedAt = _pendingReadyAt; }
     if (sequence) { *sequence = _pendingSequence; }
     if (generation) { *generation = _generation; }
-    _pendingImage = NULL;
-    _pendingMetadata = nil;
+    if (consume) { [self clearPendingImage]; }
     [_slotLock unlock];
     // Preserve decoder-supplied attachments; fill/override only source color/HDR keys.
     for (NSString* key in metadata) {
         CVBufferSetAttachment(image, (__bridge CFStringRef)key, (__bridge CFTypeRef)metadata[key], kCVAttachmentMode_ShouldPropagate);
     }
+    return image;
+}
+
+- (CVPixelBufferRef)copyPendingImageDecodedAt:(CFTimeInterval*)decodedAt sequence:(uint64_t*)sequence
+    generation:(uint64_t*)generation {
+    // Keep the image available to AVFoundation if the Metal submission fails.
+    return [self copyPendingImagePTS:NULL decodedAt:decodedAt sequence:sequence generation:generation consume:NO];
+}
+
+- (void)consumePendingImageForSequence:(uint64_t)sequence generation:(uint64_t)generation {
+    [_slotLock lock];
+    if (generation == _generation && sequence == _pendingSequence) { [self clearPendingImage]; }
+    [_slotLock unlock];
+}
+
+- (CMSampleBufferRef)copyPresentationSampleAtTime:(CFTimeInterval)time decodedAt:(CFTimeInterval*)decodedAt
+    sequence:(uint64_t*)sequence generation:(uint64_t*)generation {
+    CMTime pts;
+    CFTimeInterval imageDecodedAt;
+    CVPixelBufferRef image = [self copyPendingImagePTS:&pts decodedAt:&imageDecodedAt
+        sequence:sequence generation:generation consume:YES];
+    if (!image) { return NULL; }
+    if (decodedAt) { *decodedAt = imageDecodedAt; }
+    double age = MAX(0, time - imageDecodedAt);
     CMVideoFormatDescriptionRef description = NULL;
     CMSampleBufferRef sample = NULL;
-    OSStatus status = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, image, &description);
+    OSStatus status = noErr;
+    if (_cacheSampleMetadata && _imageFormat && CMVideoFormatDescriptionMatchesImageBuffer(_imageFormat, image)) {
+        description = (CMVideoFormatDescriptionRef)CFRetain(_imageFormat);
+    }
+    else {
+        status = CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, image, &description);
+        if (_cacheSampleMetadata && status == noErr) {
+            if (_imageFormat) { CFRelease(_imageFormat); }
+            _imageFormat = (CMVideoFormatDescriptionRef)CFRetain(description);
+        }
+    }
     if (status == noErr) {
         CMSampleTimingInfo timing = { kCMTimeInvalid, pts, kCMTimeInvalid };
         status = CMSampleBufferCreateReadyWithImageBuffer(kCFAllocatorDefault, image, description, &timing, &sample);
@@ -417,6 +495,13 @@
     [_slotLock lock];
     BOOL current = _acceptingOutputs && !_needsReset && generation == _generation && sequence == _newestSequence;
     if (!current) { _staleCandidates++; }
+    [_slotLock unlock];
+    return current;
+}
+
+- (BOOL)isPresentationGenerationCurrent:(uint64_t)generation {
+    [_slotLock lock];
+    BOOL current = _acceptingOutputs && !_needsReset && generation == _generation;
     [_slotLock unlock];
     return current;
 }

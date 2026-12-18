@@ -616,6 +616,8 @@ static NSMutableSet* hostList;
     // This fork intentionally requests the selected FPS even on a 60 Hz display.
     _streamConfig.frameRate = [streamSettings.framerate intValue];
     _streamConfig.lowLatencyMode = MLLowLatencyPresetEnabled([NSUserDefaults standardUserDefaults]);
+    _streamConfig.latencyExperiments = _streamConfig.lowLatencyMode
+        ? [[NSUserDefaults standardUserDefaults] integerForKey:MLLatencyExperimentsDefaultsKey] : 0;
     Log(LOG_I, @"Requested stream frame rate: %d FPS", _streamConfig.frameRate);
     
     _streamConfig.height = [streamSettings.height intValue];

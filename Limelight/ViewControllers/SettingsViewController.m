@@ -18,6 +18,7 @@
     NSInteger _bitrate;
     NSInteger _lastSelectedResolutionIndex;
     UISegmentedControl* _lowLatencyPresetSelector;
+    NSArray<UISwitch*>* _latencyExperimentSwitches;
 }
 
 @dynamic overrideUserInterfaceStyle;
@@ -279,6 +280,39 @@ BOOL isCustomResolution(CGSize res) {
     description.font = [UIFont systemFontOfSize:13];
     description.numberOfLines = 0;
     [self.scrollView addSubview:description];
+
+    NSArray<NSString*>* titles = @[@"Dedicated Gamepad Queue", @"Metal Presentation (SDR)",
+        @"Cache Video Sample Metadata", @"Decoder Catch-Up"];
+    NSUInteger experiments = [[NSUserDefaults standardUserDefaults] integerForKey:MLLatencyExperimentsDefaultsKey];
+    NSMutableArray<UISwitch*>* switches = [NSMutableArray arrayWithCapacity:titles.count];
+    CGFloat y = CGRectGetMaxY(description.frame) + 8;
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        UISwitch* toggle = [[UISwitch alloc] init];
+        toggle.frame = CGRectOffset(toggle.frame, CGRectGetMaxX(referenceFrame) - toggle.frame.size.width, y + 6);
+        toggle.on = (experiments & (1u << i)) != 0;
+        toggle.accessibilityLabel = titles[i];
+        UILabel* title = [[UILabel alloc] initWithFrame:CGRectMake(referenceFrame.origin.x, y,
+            referenceFrame.size.width - toggle.frame.size.width - 8, 44)];
+        title.text = titles[i];
+        title.textColor = UIColor.whiteColor;
+        title.font = [UIFont systemFontOfSize:15];
+        title.adjustsFontSizeToFitWidth = YES;
+        [self.scrollView addSubview:title];
+        [self.scrollView addSubview:toggle];
+        [switches addObject:toggle];
+        y += 44;
+    }
+    _latencyExperimentSwitches = switches;
+    [_lowLatencyPresetSelector addTarget:self action:@selector(updateLatencyExperimentAvailability)
+                           forControlEvents:UIControlEventValueChanged];
+    [self updateLatencyExperimentAvailability];
+}
+
+- (void)updateLatencyExperimentAvailability {
+    BOOL enabled = _lowLatencyPresetSelector.enabled && _lowLatencyPresetSelector.selectedSegmentIndex == 1;
+    for (UISwitch* toggle in _latencyExperimentSwitches) {
+        toggle.enabled = enabled;
+    }
 }
 
 - (void) touchModeChanged {
@@ -540,6 +574,11 @@ BOOL isCustomResolution(CGSize res) {
 
 - (void) saveSettings {
     MLSetLowLatencyPreset([NSUserDefaults standardUserDefaults], _lowLatencyPresetSelector.selectedSegmentIndex == 1);
+    NSUInteger experiments = 0;
+    for (NSUInteger i = 0; i < _latencyExperimentSwitches.count; i++) {
+        if (_latencyExperimentSwitches[i].on) { experiments |= 1u << i; }
+    }
+    [[NSUserDefaults standardUserDefaults] setInteger:experiments forKey:MLLatencyExperimentsDefaultsKey];
     DataManager* dataMan = [[DataManager alloc] init];
     NSInteger framerate = [self getChosenFrameRate];
     NSInteger height = [self getChosenStreamHeight];

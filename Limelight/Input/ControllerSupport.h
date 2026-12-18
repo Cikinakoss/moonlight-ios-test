@@ -49,5 +49,6 @@
 +(int) getConnectedGamepadMask:(StreamConfiguration*)streamConfig;
 
 -(NSUInteger) getConnectedGamepadCount;
+-(NSString*) gamepadCallbackStats;
 
 @end

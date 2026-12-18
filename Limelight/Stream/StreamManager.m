@@ -113,7 +113,10 @@
             // Pair cancellation and connection publication: stop cannot miss the
             // handoff by seeing nil immediately before we create/schedule a connection.
             if (self->_stopRequested || self.isCancelled) { return; }
-            VideoDecoderRenderer* renderer = [[VideoDecoderRenderer alloc] initWithView:self->_renderView callbacks:self->_callbacks streamAspectRatio:(float)self->_config.width / (float)self->_config.height useFramePacing:self->_config.useFramePacing lowLatencyMode:self->_config.lowLatencyMode];
+            VideoDecoderRenderer* renderer = [[VideoDecoderRenderer alloc] initWithView:self->_renderView
+                callbacks:self->_callbacks streamAspectRatio:(float)self->_config.width / (float)self->_config.height
+                useFramePacing:self->_config.useFramePacing lowLatencyMode:self->_config.lowLatencyMode
+                experiments:self->_config.latencyExperiments];
             self->_connection = [[Connection alloc] initWithConfig:self->_config renderer:renderer connectionCallbacks:self->_callbacks];
             NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
             [opQueue addOperation:self->_connection];
@@ -202,12 +205,12 @@
     }
     
     float interval = stats.endTime - stats.startTime;
-    return [NSString stringWithFormat:@"Video stream: %dx%d %.2f FPS (Codec: %@)\nFrames dropped by your network connection: %.2f%%\nAverage network latency: %@%@\n%@",
+    return [NSString stringWithFormat:@"Video stream: %dx%d %.2f FPS (Codec: %@)\nFrame gaps (network or local drops): %.2f%%\nAverage network latency: %@%@\n%@",
             _config.width,
             _config.height,
             stats.totalFrames / interval,
             [connection getActiveCodecName],
-            stats.networkDroppedFrames / interval,
+            stats.totalFrames > 0 ? 100.0 * stats.networkDroppedFrames / stats.totalFrames : 0.0,
             latencyString,
             hostProcessingString,
             [connection getVideoSubmissionStats]];
