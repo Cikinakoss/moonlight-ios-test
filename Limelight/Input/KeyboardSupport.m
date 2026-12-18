@@ -7,6 +7,7 @@
 //
 
 #import "KeyboardSupport.h"
+#import <TargetConditionals.h>
 #include <Limelight.h>
 
 @implementation KeyboardSupport
@@ -16,6 +17,7 @@
         return [KeyboardSupport sendKeyEvent:press.key down:down];
     }
     else {
+#if TARGET_OS_TV
         short keyCode;
 
         switch (press.type) {
@@ -41,6 +43,9 @@
                             0);
         
         return YES;
+#else
+        return NO;
+#endif
     }
 }
 

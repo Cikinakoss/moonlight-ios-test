@@ -128,6 +128,7 @@
         _stopRequested = YES;
         [self cancel]; // Sticky even before any Connection exists.
         connection = _connection;
+        _connection = nil;
     }
     [connection terminate];
 }
@@ -172,12 +173,11 @@
 
 - (NSString*) getStatsOverlayText {
     video_stats_t stats;
-    
-    if (!_connection) {
-        return nil;
+    Connection* connection;
+    @synchronized (self) {
+        connection = _connection;
     }
-    
-    if (![_connection getVideoStats:&stats]) {
+    if (![connection getVideoStats:&stats]) {
         return nil;
     }
     
@@ -206,11 +206,11 @@
             _config.width,
             _config.height,
             stats.totalFrames / interval,
-            [_connection getActiveCodecName],
+            [connection getActiveCodecName],
             stats.networkDroppedFrames / interval,
             latencyString,
             hostProcessingString,
-            [_connection getVideoSubmissionStats]];
+            [connection getVideoSubmissionStats]];
 }
 
 @end

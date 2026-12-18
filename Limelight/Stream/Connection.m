@@ -31,13 +31,13 @@
     id<ConnectionCallbacks> _connectionCallbacks;
     BOOL _lowLatencyMode;
     BOOL _terminationRequested; // Protected by connectionStateLock.
+    BOOL _startupInterruptArmed; // Protected by connectionStateLock.
 }
 
 static NSLock* initLock;
 static NSLock* connectionStateLock;
 static Connection* activeConnection; // Protected by connectionStateLock.
 static OpusMSDecoder* opusDecoder;
-static id<ConnectionCallbacks> _callbacks;
 static int lastFrameNumber;
 static int activeVideoFormat;
 static video_stats_t currentVideoStats;
@@ -318,29 +318,65 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
     }
 }
 
+// Clear the published session after the core stops using its renderer. The
+// caller holds initLock, so a reconnect cannot publish another session yet.
+static void ClearActiveConnection(void)
+{
+    [connectionStateLock lock];
+    activeConnection = nil;
+    renderer = nil;
+    [connectionStateLock unlock];
+}
+
++(id<ConnectionCallbacks>) activeCallbacks
+{
+    [connectionStateLock lock];
+    Connection* connection = activeConnection;
+    id<ConnectionCallbacks> callbacks = connection && !connection->_terminationRequested
+        ? connection->_connectionCallbacks : nil;
+    [connectionStateLock unlock];
+    return callbacks;
+}
+
++(void) armStartupInterrupt
+{
+    // The first stage callback runs after LiStartConnection resets its interrupt
+    // flag. Replay a stop requested during the handoff before startup can block.
+    [connectionStateLock lock];
+    Connection* connection = activeConnection;
+    if (connection && !connection->_startupInterruptArmed) {
+        connection->_startupInterruptArmed = YES;
+        if (connection->_terminationRequested) {
+            LiInterruptConnection();
+        }
+    }
+    [connectionStateLock unlock];
+}
+
 void ClStageStarting(int stage)
 {
-    [_callbacks stageStarting:LiGetStageName(stage)];
+    [Connection armStartupInterrupt];
+    [[Connection activeCallbacks] stageStarting:LiGetStageName(stage)];
 }
 
 void ClStageComplete(int stage)
 {
-    [_callbacks stageComplete:LiGetStageName(stage)];
+    [[Connection activeCallbacks] stageComplete:LiGetStageName(stage)];
 }
 
 void ClStageFailed(int stage, int errorCode)
 {
-    [_callbacks stageFailed:LiGetStageName(stage) withError:errorCode portTestFlags:LiGetPortFlagsFromStage(stage)];
+    [[Connection activeCallbacks] stageFailed:LiGetStageName(stage) withError:errorCode portTestFlags:LiGetPortFlagsFromStage(stage)];
 }
 
 void ClConnectionStarted(void)
 {
-    [_callbacks connectionStarted];
+    [[Connection activeCallbacks] connectionStarted];
 }
 
 void ClConnectionTerminated(int errorCode)
 {
-    [_callbacks connectionTerminated: errorCode];
+    [[Connection activeCallbacks] connectionTerminated:errorCode];
 }
 
 void ClLogMessage(const char* format, ...)
@@ -353,33 +389,33 @@ void ClLogMessage(const char* format, ...)
 
 void ClRumble(unsigned short controllerNumber, unsigned short lowFreqMotor, unsigned short highFreqMotor)
 {
-    [_callbacks rumble:controllerNumber lowFreqMotor:lowFreqMotor highFreqMotor:highFreqMotor];
+    [[Connection activeCallbacks] rumble:controllerNumber lowFreqMotor:lowFreqMotor highFreqMotor:highFreqMotor];
 }
 
 void ClConnectionStatusUpdate(int status)
 {
-    [_callbacks connectionStatusUpdate:status];
+    [[Connection activeCallbacks] connectionStatusUpdate:status];
 }
 
 void ClSetHdrMode(bool enabled)
 {
     [renderer setHdrMode:enabled];
-    [_callbacks setHdrMode:enabled];
+    [[Connection activeCallbacks] setHdrMode:enabled];
 }
 
 void ClRumbleTriggers(uint16_t controllerNumber, uint16_t leftTriggerMotor, uint16_t rightTriggerMotor)
 {
-    [_callbacks rumbleTriggers:controllerNumber leftTrigger:leftTriggerMotor rightTrigger:rightTriggerMotor];
+    [[Connection activeCallbacks] rumbleTriggers:controllerNumber leftTrigger:leftTriggerMotor rightTrigger:rightTriggerMotor];
 }
 
 void ClSetMotionEventState(uint16_t controllerNumber, uint8_t motionType, uint16_t reportRateHz)
 {
-    [_callbacks setMotionEventState:controllerNumber motionType:motionType reportRateHz:reportRateHz];
+    [[Connection activeCallbacks] setMotionEventState:controllerNumber motionType:motionType reportRateHz:reportRateHz];
 }
 
 void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b)
 {
-    [_callbacks setControllerLed:controllerNumber r:r g:g b:b];
+    [[Connection activeCallbacks] setControllerLed:controllerNumber r:r g:g b:b];
 }
 
 -(void) terminate
@@ -389,11 +425,13 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     // won't be able to acquire it if LiStartConnection is in
     // progress.
     [connectionStateLock lock];
+    BOOL firstRequest = !_terminationRequested;
     _terminationRequested = YES;
-    if (activeConnection == self) {
+    if (firstRequest && activeConnection == self && _startupInterruptArmed) {
         LiInterruptConnection();
     }
     [connectionStateLock unlock];
+    if (!firstRequest) { return; }
     
     // We dispatch this async to get out because this can be invoked
     // on a thread inside common and we don't want to deadlock. It also avoids
@@ -405,9 +443,7 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
         [connectionStateLock unlock];
         if (ownsConnection) {
             LiStopConnection();
-            [connectionStateLock lock];
-            activeConnection = nil;
-            [connectionStateLock unlock];
+            ClearActiveConnection();
         }
         [initLock unlock];
     });
@@ -529,23 +565,27 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
         // The core and its callbacks are global. Join the previous consumer
         // before replacing its renderer, including during rapid reconnects.
         LiStopConnection();
+        ClearActiveConnection();
         [connectionStateLock lock];
         cancelled = _terminationRequested;
         if (!cancelled) {
             activeConnection = self;
             renderer = _renderer;
-            _callbacks = _connectionCallbacks;
         }
         [connectionStateLock unlock];
         if (!cancelled) {
             LiSetSnappyGamepadInput(_lowLatencyMode);
-            LiStartConnection(&_serverInfo,
-                              &_streamConfig,
-                              &_clCallbacks,
-                              &_drCallbacks,
-                              &_arCallbacks,
-                              NULL, 0,
-                              NULL, 0);
+            int result = LiStartConnection(&_serverInfo,
+                                           &_streamConfig,
+                                           &_clCallbacks,
+                                           &_drCallbacks,
+                                           &_arCallbacks,
+                                           NULL, 0,
+                                           NULL, 0);
+            if (result != 0) {
+                // Failed startup has already stopped the core.
+                ClearActiveConnection();
+            }
         }
     }
     [initLock unlock];

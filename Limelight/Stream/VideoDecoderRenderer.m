@@ -149,8 +149,6 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     
     parameterSetBuffers = [[NSMutableArray alloc] init];
     
-    [self reinitializeDisplayLayer];
-    
     return self;
 }
 
@@ -166,6 +164,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         return;
     }
     [self performOnMainThread:^{
+        [self reinitializeDisplayLayer];
         self->_displayCallbacks = 0;
         self->_displayIntervalTotal = 0;
         self->_displayIntervalSamples = 0;
@@ -359,20 +358,25 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         }
         // No further compressed submissions; drain callbacks before releasing the slot.
         [_latestDecoder stop];
-        [_decoderLock lock];
-        if (formatDesc) {
-            CFRelease(formatDesc);
-            formatDesc = NULL;
-        }
-        [parameterSetBuffers removeAllObjects];
-        [_decoderLock unlock];
     }
     // Stop returns only after the consumer and its main-thread layer work finish.
     // The core calls DrStop BEFORE shutting down/destroying its decode-unit queue.
     [self performOnMainThread:^{
         [self->_displayLink invalidate];
         self->_displayLink = nil;
+        [self->displayLayer removeFromSuperlayer];
+        self->displayLayer = nil;
+        if (@available(iOS 17.0, tvOS 17.0, *)) {
+            self->_sampleBufferRenderer = nil;
+        }
     }];
+    [_decoderLock lock];
+    if (formatDesc) {
+        CFRelease(formatDesc);
+        formatDesc = NULL;
+    }
+    [parameterSetBuffers removeAllObjects];
+    [_decoderLock unlock];
 }
 
 - (BOOL)reportLatestDecoderFailureIfNeeded

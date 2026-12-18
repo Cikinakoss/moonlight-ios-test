@@ -22,12 +22,23 @@ static void (^duringRequest)(NSString*);
 @interface VideoDecoderRenderer : NSObject
 - (id)initWithView:(UIView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)ratio useFramePacing:(BOOL)pacing lowLatencyMode:(BOOL)lowLatencyMode;
 @end
+static __weak VideoDecoderRenderer* lastRenderer;
 @implementation VideoDecoderRenderer
 - (id)initWithView:(UIView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)ratio useFramePacing:(BOOL)pacing lowLatencyMode:(BOOL)lowLatencyMode { rendererLowLatency = lowLatencyMode; return [super init]; }
 @end
 #include "connection-under-test.inc"
-@implementation Connection
-- (id)initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer*)renderer connectionCallbacks:(id<ConnectionCallbacks>)callbacks { self = [super init]; created++; connectionLowLatency = config.lowLatencyMode; connectionFrameRate = config.frameRate; return self; }
+@implementation Connection {
+    VideoDecoderRenderer* _renderer;
+}
+- (id)initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer*)renderer connectionCallbacks:(id<ConnectionCallbacks>)callbacks {
+    self = [super init];
+    _renderer = renderer;
+    lastRenderer = renderer;
+    created++;
+    connectionLowLatency = config.lowLatencyMode;
+    connectionFrameRate = config.frameRate;
+    return self;
+}
 - (void)terminate { [self cancel]; terminated++; }
 - (void)main {}
 - (BOOL)getVideoStats:(video_stats_t*)stats { return NO; }
@@ -132,9 +143,17 @@ int main(void) {
         [stream stopStream]; drainMainQueue();
         CHECK(created == 0);
         stream = manager(); [stream main]; drainMainQueue();
-        CHECK(created == 1 && !rendererLowLatency && !connectionLowLatency);
+        CHECK(created == 1 && !rendererLowLatency && !connectionLowLatency && lastRenderer);
+        [stream stopStream];
         [stream stopStream];
         CHECK(terminated == 1);
+        // The operation queue may still own the completed Connection briefly.
+        NSDate* releaseDeadline = [NSDate dateWithTimeIntervalSinceNow:5];
+        while (lastRenderer && releaseDeadline.timeIntervalSinceNow > 0) {
+            @autoreleasepool { drainMainQueue(); }
+        }
+        CHECK(lastRenderer == nil);
+        CHECK([stream getStatsOverlayText] == nil);
         // The shared preset reaches both consumers without changing selected FPS.
         StreamConfiguration* config = [StreamConfiguration new];
         config.width = config.height = 16;
@@ -145,7 +164,7 @@ int main(void) {
         CHECK(created == 2 && rendererLowLatency && connectionLowLatency);
         CHECK(connectionFrameRate == 60);
         [stream stopStream]; CHECK(terminated == 2);
-        NSLog(@"PASS: cancellation before HTTP, during serverinfo/launch/resume, queued main handoff, and published connection termination");
+        NSLog(@"PASS: startup cancellation, preset propagation, and renderer ownership after repeated stop");
     }
     return 0;
 }
